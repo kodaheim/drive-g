@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>運転Gモニター</title>
+<style>
+:root{--bg:#111;--ink:#eee;--sub:#999;--ok:#1fa34a;--warn:#e0a400;--ng:#d4262b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+#lamp{height:30vh;display:flex;align-items:center;justify-content:center;flex-direction:column;background:#333;transition:background .15s}
+#big{font-size:64px;font-weight:800;line-height:1}
+#lab{font-size:18px;margin-top:6px}
+main{padding:12px}
+.row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:8px 0}
+.box{background:#1d1d1d;border-radius:8px;padding:6px;text-align:center}
+.box b{display:block;font-size:20px}.box span{font-size:12px;color:var(--sub)}
+canvas{width:100%;height:180px;background:#181818;border-radius:8px;display:block}
+button,select,input{font-size:16px;padding:10px;border-radius:8px;border:1px solid #444;background:#222;color:var(--ink)}
+button{min-height:44px}
+.ctl{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.ctl button{flex:1 1 30%}
+details{margin-top:10px}
+label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0}
+label input{width:90px}
+#msg{color:var(--sub);font-size:13px;min-height:1.4em}
+.lg{font-size:12px;color:var(--sub)}
+.lg i{display:inline-block;width:10px;height:3px;margin:0 4px 2px 8px;vertical-align:middle}
+</style>
+</head>
+<body>
+<div id="lamp"><div id="big">--</div><div id="lab">停止中</div></div>
+<main>
+<div class="row">
+ <div class="box"><b id="vLon">0.00</b><span>前後G</span></div>
+ <div class="box"><b id="vLat">0.00</b><span>横G</span></div>
+ <div class="box"><b id="vJerk">0.0</b><span>ジャーク m/s³</span></div>
+ <div class="box"><b id="vYaw">0</b><span>ヨー °/s</span></div>
+</div>
+<canvas id="cv"></canvas>
+<div class="lg"><i style="background:#4aa3ff"></i>前後G<i style="background:#ff8a3d"></i>横G<i style="background:#b77cff"></i>ジャーク/10</div>
+<div class="row">
+ <div class="box"><b id="cAcc">0</b><span>急加速</span></div>
+ <div class="box"><b id="cBrk">0</b><span>急ブレーキ</span></div>
+ <div class="box"><b id="cLat">0</b><span>急ハンドル</span></div>
+ <div class="box"><b id="score">100</b><span>スコア</span></div>
+</div>
+<div class="ctl">
+ <button id="bStart">開始（停車中に）</button>
+ <button id="bStop">停止</button>
+ <button id="bCsv">CSV保存</button>
+</div>
+<div id="msg">スマホをホルダーに固定し、停車中に「開始」。2秒間で姿勢を補正します。</div>
+<details>
+<summary>設定</summary>
+<label>取り付け<select id="mount">
+ <option value="stand">立てる（画面が運転者向き）</option>
+ <option value="flat">平置き（画面が上、上端が前）</option>
+</select></label>
+<label>加速 しきい値 [G]<input id="tAcc" type="number" step="0.01" value="0.15"></label>
+<label>減速 しきい値 [G]<input id="tBrk" type="number" step="0.01" value="0.20"></label>
+<label>横G しきい値 [G]<input id="tLat" type="number" step="0.01" value="0.20"></label>
+<label>ジャーク しきい値 [m/s³]<input id="tJerk" type="number" step="0.5" value="5"></label>
+<label>フィルタ [Hz]<input id="fc" type="number" step="0.5" value="2"></label>
+<label>警告音<input id="beep" type="checkbox" checked style="width:auto"></label>
+<p class="lg">黄＝しきい値の70%以上、赤＝しきい値超え。値は目安なので、自分の運転のログを見て調整してください。</p>
+</details>
+</main>
+<script>
+{
+const $=id=>document.getElementById(id);
+const G=9.81;
+let running=false,calib=null,calibBuf=[],up=null,fwd=null,lat=null;
+let fLon=0,fLat=0,fYaw=0,prevLon=0,fJerk=0,lastT=0;
+let cnt={acc:0,brk:0,lat:0},prevState={acc:0,brk:0,lat:0};
+let hist=[],log=[],wake=null,audio=null,lastBeep=0,t0=0,driveT=0;
+
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const norm=a=>{const n=Math.hypot(...a);return a.map(x=>x/n)};
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+
+function setupAxes(g){
+  up=norm(g); // 静止時のaccelerationIncludingGravityは上向き
+  const ref=$('mount').value==='stand'?[0,0,-1]:[0,1,0];
+  const d=dot(ref,up);
+  fwd=norm(ref.map((r,i)=>r-d*up[i]));
+  lat=cross(up,fwd); // 左向き正
+}
+
+function beep(){
+  if(!$('beep').checked||!audio)return;
+  const now=performance.now(); if(now-lastBeep<800)return; lastBeep=now;
+  const o=audio.createOscillator(),gn=audio.createGain();
+  o.frequency.value=1500;gn.gain.value=0.3;o.connect(gn).connect(audio.destination);
+  o.start();o.stop(audio.currentTime+0.15);
+}
+
+function onMotion(e){
+  if(!running)return;
+  const ag=e.accelerationIncludingGravity,a=e.acceleration,r=e.rotationRate;
+  if(!ag||ag.x==null)return;
+  if(!calib){
+    calibBuf.push([ag.x,ag.y,ag.z]);
+    if(calibBuf.length>=100||performance.now()-t0>2000&&calibBuf.length>20){
+      const m=[0,1,2].map(i=>calibBuf.reduce((s,v)=>s+v[i],0)/calibBuf.length);
+      setupAxes(m);calib=m;lastT=performance.now();
+      $('msg').textContent='補正完了。計測中です。';
+    }
+    return;
+  }
+  const now=performance.now(),dt=Math.min(0.1,(now-lastT)/1000)||0.016;lastT=now;
+  driveT+=dt;
+  // 線形加速度（無ければ重力込みから差し引き）
+  const lin=(a&&a.x!=null)?[a.x,a.y,a.z]:[ag.x-calib[0],ag.y-calib[1],ag.z-calib[2]];
+  const fc=+$('fc').value||2,k=dt/(1/(2*Math.PI*fc)+dt);
+  const lon=dot(lin,fwd),la=dot(lin,lat);
+  fLon+=k*(lon-fLon);fLat+=k*(la-fLat);
+  const j=(fLon-prevLon)/dt;prevLon=fLon;fJerk+=k*(j-fJerk);
+  if(r&&r.alpha!=null){const w=[r.beta,r.gamma,r.alpha];fYaw+=k*(dot(w,up)-fYaw);}
+
+  const gLon=fLon/G,gLat=fLat/G;
+  const tA=+$('tAcc').value,tB=+$('tBrk').value,tL=+$('tLat').value,tJ=+$('tJerk').value;
+  const ratio=Math.max(gLon>0?gLon/tA:-gLon/tB,Math.abs(gLat)/tL,Math.abs(fJerk)/tJ);
+  // イベントカウント（立ち上がりで1回）
+  const st={acc:gLon>tA?1:0,brk:-gLon>tB?1:0,lat:Math.abs(gLat)>tL?1:0};
+  for(const key in st){if(st[key]&&!prevState[key]){cnt[key]++;beep();}}
+  prevState=st;
+  if(Math.abs(fJerk)>tJ)beep();
+
+  const lamp=$('lamp');
+  lamp.style.background=ratio<0.7?'var(--ok)':ratio<1?'var(--warn)':'var(--ng)';
+  $('lab').textContent=ratio<0.7?'スムーズ':ratio<1?'注意':'荒い！';
+  $('big').textContent=Math.hypot(gLon,gLat).toFixed(2)+'G';
+  $('vLon').textContent=gLon.toFixed(2);$('vLat').textContent=gLat.toFixed(2);
+  $('vJerk').textContent=fJerk.toFixed(1);$('vYaw').textContent=fYaw.toFixed(0);
+  $('cAcc').textContent=cnt.acc;$('cBrk').textContent=cnt.brk;$('cLat').textContent=cnt.lat;
+  const ev=cnt.acc+cnt.brk+cnt.lat,mins=Math.max(1,driveT/60);
+  $('score').textContent=Math.max(0,Math.round(100-ev/mins*10));
+
+  hist.push([gLon,gLat,fJerk/10]);if(hist.length>600)hist.shift();
+  log.push([(new Date()).toLocaleTimeString(),gLon.toFixed(3),gLat.toFixed(3),fJerk.toFixed(2),fYaw.toFixed(1),ratio.toFixed(2)]);
+}
+
+function draw(){
+  const cv=$('cv'),c=cv.getContext('2d'),w=cv.width=cv.clientWidth*devicePixelRatio,h=cv.height=cv.clientHeight*devicePixelRatio;
+  const ys=h/2/0.5; // ±0.5G
+  c.strokeStyle='#333';c.lineWidth=1;
+  for(const g of[-0.4,-0.2,0,0.2,0.4]){c.beginPath();c.moveTo(0,h/2-g*ys);c.lineTo(w,h/2-g*ys);c.stroke();}
+  c.fillStyle='#777';c.font=(11*devicePixelRatio)+'px sans-serif';
+  for(const g of[-0.4,-0.2,0.2,0.4])c.fillText(g.toFixed(1),4,h/2-g*ys-3);
+  ['#4aa3ff','#ff8a3d','#b77cff'].forEach((col,i)=>{
+    c.strokeStyle=col;c.lineWidth=2*devicePixelRatio;c.beginPath();
+    hist.forEach((p,n)=>{const x=w*n/600,y=h/2-Math.max(-0.5,Math.min(0.5,p[i]))*ys;n?c.lineTo(x,y):c.moveTo(x,y);});
+    c.stroke();
+  });
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+$('bStart').onclick=async()=>{
+  if(!window.isSecureContext){$('msg').textContent='httpsで開かれていません（'+location.protocol+'）。センサーが使えないため、GitHub Pagesなどhttpsで開いてください。';return;}
+  let warn='';
+  try{
+    if(typeof DeviceMotionEvent!=='undefined'&&DeviceMotionEvent.requestPermission){
+      const p=await DeviceMotionEvent.requestPermission();if(p!=='granted')warn='許可応答: '+p;
+    }
+  }catch(e){warn='許可要求エラー: '+(e&&e.message||e);}
+  try{if(navigator.permissions){for(const n of['accelerometer','gyroscope']){const s=await navigator.permissions.query({name:n});if(s.state==='denied')warn+=' '+n+'がブロック中';}}}catch(e){}
+  try{audio=audio||new AudioContext();audio.resume();}catch(e){}
+  try{wake=await navigator.wakeLock.request('screen');}catch(e){}
+  calib=null;calibBuf=[];hist=[];log=[];cnt={acc:0,brk:0,lat:0};driveT=0;fLon=fLat=fYaw=fJerk=prevLon=0;
+  t0=performance.now();running=true;
+  $('msg').textContent='姿勢補正中…動かさないでください。'+(warn?'（'+warn+'）':'');
+  setTimeout(()=>{if(running&&!calibBuf.length)$('msg').textContent='センサー値が来ません。Chromeの「サイトの設定 > モーションセンサー」が許可になっているか確認してください。'+(warn?'（'+warn+'）':'');},2500);
+};
+window.addEventListener('devicemotion',onMotion);
+$('bStop').onclick=()=>{running=false;try{wake&&wake.release();}catch(e){}$('lab').textContent='停止中';$('lamp').style.background='#333';$('msg').textContent='停止しました。CSV保存できます。';};
+$('bCsv').onclick=()=>{
+  const csv='time,lonG,latG,jerk,yaw_dps,ratio\n'+log.map(r=>r.join(',')).join('\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  a.download='drive_'+Date.now()+'.csv';a.click();
+};
+document.addEventListener('visibilitychange',async()=>{if(running&&document.visibilityState==='visible'){try{wake=await navigator.wakeLock.request('screen');}catch(e){}}});
+}
+</script>
+</body>
+</html>
